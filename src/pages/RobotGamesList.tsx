@@ -18,6 +18,7 @@ export default function RobotGamesList() {
   const [games, setGames] = useState<RobotGame[]>([]);
   const [seasons, setSeasons] = useState<Season[]>([]);
   const [loading, setLoading] = useState(true);
+  const [creatingSeason, setCreatingSeason] = useState<number | null>(null);
 
   const navigate = useNavigate();
 
@@ -57,6 +58,27 @@ export default function RobotGamesList() {
     setLoading(false);
   }
 
+  async function createGame(seasonYear: number) {
+    if (creatingSeason !== null) return;
+    setCreatingSeason(seasonYear);
+
+    const { data, error } = await supabaseRetry(async () =>
+      supabase
+        .from("robotgames")
+        .insert({ name: "New Robot Game", season: seasonYear })
+        .select("id, name, season")
+        .single()
+    );
+
+    if (error || !data) {
+      console.error("Error creating robotgame:", error);
+      setCreatingSeason(null);
+      return;
+    }
+
+    navigate(`/robotgameeditor/${data.id}`);
+  }
+
   async function deleteGame(gameId: number) {
     const { error } = await supabaseRetry(async () =>
       supabase
@@ -70,7 +92,7 @@ export default function RobotGamesList() {
       return;
     }
 
-    setGames(prev => prev.filter(g => g.id !== gameId));
+    setGames((prev) => prev.filter((g) => g.id !== gameId));
   }
 
   if (loading) {
@@ -111,10 +133,13 @@ export default function RobotGamesList() {
                 color: "#ffffff",
               }}
             >
-              <span>{group.season.year}/{(group.season.year % 100) + 1} – {group.season.name}</span>
+              <span>
+                {group.season.year}/{(group.season.year % 100) + 1} – {group.season.name}
+              </span>
               <button
-                onClick={() => navigate("/createrobotgame")}
-                className="underline hover:text-gray-300"
+                onClick={() => createGame(group.season.year)}
+                disabled={creatingSeason !== null}
+                className="underline hover:text-gray-300 disabled:opacity-50"
                 title="new robotgame"
               >
                 <i className="uil uil-plus-circle"></i>
@@ -127,16 +152,28 @@ export default function RobotGamesList() {
                 key={game.id}
                 className="mb-4 px-4 py-2 rounded-lg bg-gray-800 flex justify-between items-center"
               >
-                <button className="text-lg font-semibold underline hover:text-gray-300 whitespace-nowrap overflow-hidden" onClick={() => navigate(`/runslist/${game.id}`)}>
+                <button
+                  className="text-lg font-semibold underline hover:text-gray-300 whitespace-nowrap overflow-hidden"
+                  onClick={() => navigate(`/runslist/${game.id}`)}
+                >
                   {game.name}
                 </button>
-                <button
-                  onClick={() => deleteGame(game.id)}
-                  className="underline text-red-500 hover:text-red-400"
-                  title="delete robotgame"
-                >
-                  <i className="uil uil-trash-alt"></i>
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    onClick={() => navigate(`/RobotGameEditor/${game.id}`)}
+                    className="hover:text-gray-300"
+                    title="edit robotgame"
+                  >
+                    <i className="uil uil-pen"></i>
+                  </button>
+                  <button
+                    onClick={() => deleteGame(game.id)}
+                    className="underline text-red-500 hover:text-red-400"
+                    title="delete robotgame"
+                  >
+                    <i className="uil uil-trash-alt"></i>
+                  </button>
+                </div>
               </div>
             ))}
           </div>
