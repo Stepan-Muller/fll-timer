@@ -30,6 +30,7 @@ type Phase = {
   id: number;
   name: string;
   color: string | null;
+  order: number;
   mission_parts_phases: MissionPartPhase[];
 };
 
@@ -49,6 +50,9 @@ export default function Timer() {
   const [phases, setPhases] = useState<Phase[]>([]);
   const [initialLoading, setInitialLoading] = useState(true);
   const [runId, setRunId] = useState<number | null>(null);
+  const runIdRef = useRef<number | null>(null);
+  const runPromiseRef = useRef<Promise<number | null> | null>(null);
+
   const [currentIndex, setCurrentIndex] = useState(0);
 
   const [startTime, setStartTime] = useState<number>(0);
@@ -70,18 +74,24 @@ export default function Timer() {
 
   const navigate = useNavigate();
 
-  // Single load (phases + mission data)
+  // Single load (phases + mission data, ordered by `order` in both tables)
   useEffect(() => {
+    let cancelled = false;
+
     const loadPhases = async () => {
       setInitialLoading(true);
+      runIdRef.current = null;
+      runPromiseRef.current = null;
+      setRunId(null);
 
-      const { data } = await supabaseRetry(async () =>
+      const { data, error } = await supabaseRetry(async () =>
         supabase
           .from("phases")
           .select(`
             id,
             name,
             color,
+            order,
             mission_parts_phases (
               order,
               mission_part:mission_parts (
@@ -101,37 +111,49 @@ export default function Timer() {
             )
           `)
           .eq("robotgame", robotgame)
+          .order("order", { ascending: true })
           .order("id", { ascending: true })
       );
 
-      if (!data) {
+      if (cancelled) return;
+
+      if (error || !data) {
+        if (error) console.error("Error loading phases:", error);
         setPhases([]);
         setInitialLoading(false);
         return;
       }
 
-      const sorted = data.map((phase: any) => ({
-        ...phase,
-        mission_parts_phases: (phase.mission_parts_phases || [])
-          .sort((a: any, b: any) => a.order - b.order)
-          .map((item: any) => ({
-            ...item,
-            mission_part: item.mission_part
-              ? {
-                  ...item.mission_part,
-                  mission_options: [...(item.mission_part.mission_options || [])].sort(
-                    (a: MissionOption, b: MissionOption) => a.id - b.id
-                  ),
-                }
-              : item.mission_part,
-          })),
-      }));
+      const sorted: Phase[] = [...data]
+        .sort((a: any, b: any) => (a.order ?? 0) - (b.order ?? 0) || a.id - b.id)
+        .map((phase: any) => ({
+          ...phase,
+          mission_parts_phases: [...(phase.mission_parts_phases || [])]
+            .filter((item: any) => Boolean(item.mission_part))
+            .sort((a: any, b: any) => (a.order ?? 0) - (b.order ?? 0))
+            .map((item: any) => ({
+              ...item,
+              mission_part: {
+                ...item.mission_part,
+                mission: Array.isArray(item.mission_part.mission)
+                  ? item.mission_part.mission[0]
+                  : item.mission_part.mission,
+                mission_options: [...(item.mission_part.mission_options || [])].sort(
+                  (a: MissionOption, b: MissionOption) => a.id - b.id
+                ),
+              },
+            })),
+        }));
 
       setPhases(sorted);
       setInitialLoading(false);
     };
 
     loadPhases();
+
+    return () => {
+      cancelled = true;
+    };
   }, [robotgame]);
 
   const missionFlow: MissionFlowItem[] = useMemo(() => {
@@ -147,25 +169,40 @@ export default function Timer() {
     );
   }, [phases]);
 
-  // Start run
+  // Ensure a single DB run record exists and return its real ID
+  const ensureRunId = async (): Promise<number | null> => {
+    if (runIdRef.current !== null) return runIdRef.current;
+
+    if (!runPromiseRef.current) {
+      runPromiseRef.current = (async () => {
+        const { data, error } = await supabaseRetry(async () =>
+          supabase
+            .from("runs")
+            .insert({ robotgame: robotgame })
+            .select("id")
+            .single()
+        );
+
+        if (error || !data) {
+          console.error("Error creating run:", error);
+          runPromiseRef.current = null;
+          return null;
+        }
+
+        runIdRef.current = data.id;
+        setRunId(data.id);
+        return data.id;
+      })();
+    }
+
+    return runPromiseRef.current;
+  };
+
+  // Start run once phases are loaded
   useEffect(() => {
-    const startRun = async () => {
-      if (runId || !phases.length) return;
-      setRunId(1);
-
-      const { data } = await supabaseRetry(async () =>
-        supabase
-          .from("runs")
-          .insert({ robotgame: robotgame })
-          .select()
-          .single()
-      );
-
-      setRunId(data.id);
-    };
-
-    startRun();
-  }, [phases]);
+    if (!phases.length || runIdRef.current !== null || runPromiseRef.current) return;
+    ensureRunId();
+  }, [phases, robotgame]);
 
   // Timer effects
   useEffect(() => {
@@ -201,8 +238,14 @@ export default function Timer() {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === " ") {
         event.preventDefault();
-        next();
+        if (!initialLoading) {
+          next();
+        }
+        return;
       }
+
+      const currentItem = missionFlow[currentPartIndex];
+      if (!currentItem) return;
 
       if (event.key === "ArrowDown" || event.key === "ArrowRight") {
         event.preventDefault();
@@ -216,12 +259,13 @@ export default function Timer() {
         }
       } else if (event.key === "Enter") {
         event.preventDefault();
-        handleOptionChange(
-          missionFlow[currentPartIndex].mission_part.id,
-          missionFlow[currentPartIndex].mission_part.mission_options[
-            missionFlow[currentPartIndex].mission_part.mission_options.length - 1
-          ].id
-        );
+        const options = currentItem.mission_part.mission_options;
+        if (options.length > 0) {
+          handleOptionChange(
+            currentItem.mission_part.id,
+            options[options.length - 1].id
+          );
+        }
 
         // Auto advance to next mission part
         if (currentPartIndex < missionFlow.length - 1) {
@@ -231,11 +275,11 @@ export default function Timer() {
         event.preventDefault();
         const num = Number(event.code.replace("Digit", ""));
         if (num === 0) {
-          handleOptionChange(missionFlow[currentPartIndex].mission_part.id, null);
-        } else if (num <= missionFlow[currentPartIndex].mission_part.mission_options.length) {
+          handleOptionChange(currentItem.mission_part.id, null);
+        } else if (num <= currentItem.mission_part.mission_options.length) {
           handleOptionChange(
-            missionFlow[currentPartIndex].mission_part.id,
-            missionFlow[currentPartIndex].mission_part.mission_options[num - 1].id
+            currentItem.mission_part.id,
+            currentItem.mission_part.mission_options[num - 1].id
           );
         }
 
@@ -247,11 +291,11 @@ export default function Timer() {
         event.preventDefault();
         const num = parseInt(event.key, 10);
         if (num === 0) {
-          handleOptionChange(missionFlow[currentPartIndex].mission_part.id, null);
-        } else if (num <= missionFlow[currentPartIndex].mission_part.mission_options.length) {
+          handleOptionChange(currentItem.mission_part.id, null);
+        } else if (num <= currentItem.mission_part.mission_options.length) {
           handleOptionChange(
-            missionFlow[currentPartIndex].mission_part.id,
-            missionFlow[currentPartIndex].mission_part.mission_options[num - 1].id
+            currentItem.mission_part.id,
+            currentItem.mission_part.mission_options[num - 1].id
           );
         }
 
@@ -267,7 +311,7 @@ export default function Timer() {
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [currentPartIndex, missionFlow, currentIndex, phases, runStartTime, runFinished, runId, savingParts]);
+  }, [currentPartIndex, missionFlow, currentIndex, phases, runStartTime, runFinished, runId, savingParts, initialLoading]);
 
   useEffect(() => {
     const item = missionFlow[currentPartIndex];
@@ -288,23 +332,19 @@ export default function Timer() {
 
   const next = async () => {
     if (currentIndex >= phases.length - 1) return;
-    console.log(currentIndex);
-    let id = runId;
 
+    const now = Date.now();
     const nextIndex = currentIndex + 1;
     const currentPhase = phases[currentIndex];
+    const currentPhaseStartTime = startTime;
 
     // Move to next phase
     setCurrentIndex(nextIndex);
-
-    setLoading((prev) => prev + 1);
-
-    const currentPhaseStartTime = startTime;
-    setStartTime(Date.now());
+    setStartTime(now);
     setElapsed(0);
 
     if (runStartTime === null) {
-      setRunStartTime(Date.now());
+      setRunStartTime(now);
     }
     if (
       (!(nextIndex > 0 && nextIndex < phases.length - 1) || phases[nextIndex] === null) &&
@@ -317,24 +357,29 @@ export default function Timer() {
     if (!currentPhase) return;
 
     // If this phase is timed, save its duration
-    if (currentIndex > 0 && currentIndex < phases.length - 1 && startTime !== null) {
-      const duration = Date.now() - currentPhaseStartTime;
+    if (currentIndex > 0 && currentIndex < phases.length - 1 && currentPhaseStartTime > 0) {
+      const duration = now - currentPhaseStartTime;
+      setLoading((prev) => prev + 1);
 
-      const { error: insertError } = await supabaseRetry(async () =>
-        supabase.from("run_times").insert({
-          run_id: id,
-          phase: currentPhase.id,
-          time: duration,
-        })
-      );
+      try {
+        const id = await ensureRunId();
+        if (!id) return;
 
-      if (insertError) {
-        console.error(insertError);
-        return;
+        const { error: insertError } = await supabaseRetry(async () =>
+          supabase.from("run_times").insert({
+            run_id: id,
+            phase: currentPhase.id,
+            time: duration,
+          })
+        );
+
+        if (insertError) {
+          console.error("Error saving phase time:", insertError);
+        }
+      } finally {
+        setLoading((prev) => prev - 1);
       }
     }
-
-    setLoading((prev) => prev - 1);
   };
 
   const handleOptionChange = async (
@@ -352,45 +397,49 @@ export default function Timer() {
 
     setLoading((prev) => prev + 1);
 
-    let id = runId;
+    try {
+      const id = await ensureRunId();
+      if (!id) return;
 
-    // Get all options belonging to this mission_part
-    const { data } = await supabaseRetry(async () =>
-      supabase
-        .from("mission_options")
-        .select(`
-        id,
-        mission_part
-      `)
-        .eq("mission_part", mission_part_id)
-    );
-
-    const optionIds = data?.map((item) => item.id) || [];
-
-    // Delete previous selections
-    await supabaseRetry(async () =>
-      supabase
-        .from("run_missions")
-        .delete()
-        .in("mission_option", optionIds)
-        .eq("run_id", id)
-    );
-
-    // Insert new selection if not "Nothing"
-    if (option_id !== null) {
-      await supabaseRetry(async () =>
+      // Get all options belonging to this mission_part
+      const { data } = await supabaseRetry(async () =>
         supabase
-          .from("run_missions")
-          .insert({
-            run_id: id,
-            mission_option: option_id,
-          })
+          .from("mission_options")
+          .select(`
+            id,
+            mission_part
+          `)
+          .eq("mission_part", mission_part_id)
       );
+
+      const optionIds = data?.map((item) => item.id) || [];
+
+      // Delete previous selections
+      if (optionIds.length > 0) {
+        await supabaseRetry(async () =>
+          supabase
+            .from("run_missions")
+            .delete()
+            .in("mission_option", optionIds)
+            .eq("run_id", id)
+        );
+      }
+
+      // Insert new selection if not "Nothing"
+      if (option_id !== null) {
+        await supabaseRetry(async () =>
+          supabase
+            .from("run_missions")
+            .insert({
+              run_id: id,
+              mission_option: option_id,
+            })
+        );
+      }
+    } finally {
+      setLoading((prev) => prev - 1);
+      setSavingParts((prev) => ({ ...prev, [mission_part_id]: false }));
     }
-
-    setLoading((prev) => prev - 1);
-
-    setSavingParts((prev) => ({ ...prev, [mission_part_id]: false }));
   };
 
   const totalPoints = missionFlow.reduce((sum, item) => {
@@ -568,9 +617,9 @@ export default function Timer() {
 
                   {/* Missions */}
                   <div className="px-4">
-                    {phaseGroup.missions.map((missionGroup: any) => (
+                    {phaseGroup.missions.map((missionGroup: any, missionIndex: number) => (
                       <div
-                        key={missionGroup.mission.id}
+                        key={`${missionGroup.mission.id}-${missionIndex}`}
                         className="my-4 pb-2 bg-gray-800 rounded-lg shadow overflow-hidden"
                       >
                         <div className="px-4 py-2 mb-2 bg-gray-700 font-bold">
@@ -591,7 +640,7 @@ export default function Timer() {
                                 partRefs.current[part.id] = el;
                               }}
                               className={`flex w-full outline rounded overflow-hidden ${
-                                part === missionFlow[currentPartIndex].mission_part
+                                part === missionFlow[currentPartIndex]?.mission_part
                                   ? "outline-4 outline-gray-500"
                                   : "outline-1 outline-gray-600"
                               }`}
